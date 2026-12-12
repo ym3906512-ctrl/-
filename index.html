@@ -260,7 +260,7 @@
       box-shadow: var(--shadow-sm);
     }
 
-    /* Setup Layout (Clean 2-Column Desktop, Comfortable Single-Column Mobile) */
+    /* Setup Layout */
     .setup-grid {
       display: grid;
       grid-template-columns: 1fr;
@@ -1241,7 +1241,7 @@
 
     <main class="main-wrap">
       <div class="page-container">
-        <!-- Setup Stage (Second Clean Layout) -->
+        <!-- Setup Stage -->
         <section id="setupStage">
           <div class="setup-grid">
             <!-- Lesson Column -->
@@ -1461,7 +1461,7 @@
         history: "tahlil_exam_history_v1"
       };
 
-      var MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"];
+      var GEMINI_MODEL = "models/gemini-3.5-flash-lite";
       var MAX_BUNDLE_CHARS = 18000;
 
       var SUBJECTS = [
@@ -1906,7 +1906,7 @@
         el.gradeError.classList.remove("hidden");
       }
 
-      // Gemini API Client
+      // Gemini API Client (models/gemini-3.5-flash-lite)
       function extractJsonObject(rawText) {
         var trimmed = String(rawText || "").trim();
         var cleaned = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
@@ -1923,10 +1923,16 @@
       }
 
       async function callGeminiJson(apiKey, parts, systemInstruction, temperature) {
+        var url =
+          "https://generativelanguage.googleapis.com/v1beta/" +
+          GEMINI_MODEL +
+          ":generateContent?key=" +
+          encodeURIComponent(apiKey);
+
+        var maxAttempts = 2;
         var lastError = null;
-        for (var i = 0; i < MODELS.length; i++) {
-          var model = MODELS[i];
-          var url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + encodeURIComponent(apiKey);
+
+        for (var attempt = 0; attempt < maxAttempts; attempt++) {
           var controller = new AbortController();
           var timer = window.setTimeout(function () { controller.abort(); }, 65000);
 
@@ -1951,9 +1957,12 @@
             var data = await response.json();
             if (!response.ok) {
               var msg = (data && data.error && data.error.message) ? data.error.message : ("HTTP " + response.status);
-              var retriable = response.status === 429 || response.status === 503 || response.status === 404;
               lastError = new Error(msg);
-              if (retriable && i < MODELS.length - 1) continue;
+              var retriable = response.status === 429 || response.status === 503;
+              if (retriable && attempt < maxAttempts - 1) {
+                await new Promise(function (resolve) { window.setTimeout(resolve, 1200); });
+                continue;
+              }
               throw lastError;
             }
 
@@ -1971,7 +1980,7 @@
             if (err && err.name === "AbortError") {
               lastError = new Error("انتهت مهلة الاتصال بالنموذج. يرجى المحاولة مرة أخرى.");
             }
-            if (i < MODELS.length - 1) continue;
+            if (attempt < maxAttempts - 1) continue;
           }
         }
         throw lastError || new Error("تعذر الاتصال بواجهة Gemini API.");
