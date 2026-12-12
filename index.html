@@ -133,6 +133,7 @@
       border: none;
       background: none;
       cursor: pointer;
+      touch-action: manipulation;
     }
 
     button:disabled {
@@ -599,15 +600,11 @@
       font-weight: 700;
       font-size: 1rem;
       white-space: nowrap;
-      transition: background-color 0.15s ease, transform 0.1s ease;
+      transition: background-color 0.15s ease;
     }
 
     .btn-primary:hover:not(:disabled) {
       background: var(--accent-hover);
-    }
-
-    .btn-primary:active:not(:disabled) {
-      transform: scale(0.99);
     }
 
     .btn-secondary {
@@ -655,7 +652,7 @@
       line-height: 1.55;
     }
 
-    /* Exam Solve View */
+    /* Exam Solve View (Static, Zero-Shift, Instant Selection) */
     .exam-wrap {
       max-width: 820px;
       margin: 0 auto;
@@ -706,7 +703,7 @@
       background: var(--accent);
       transform-origin: right center;
       transform: scaleX(0);
-      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+      transition: transform 0.2s ease-out;
     }
 
     .nav-dots-row {
@@ -731,6 +728,13 @@
       white-space: nowrap;
     }
 
+    .q-nav-chip-icon {
+      display: inline-block;
+      width: 1.05em;
+      text-align: center;
+      flex-shrink: 0;
+    }
+
     .q-nav-chip.current {
       border-color: var(--accent);
       background: var(--accent-soft);
@@ -742,19 +746,8 @@
       color: var(--green);
     }
 
-    @keyframes questionSlide {
-      from {
-        opacity: 0;
-        transform: translateY(8px);
-      }
-      to {
-        opacity: 1;
-        transform: translateY(0);
-      }
-    }
-
     .question-stage {
-      animation: questionSlide 0.18s cubic-bezier(0.16, 1, 0.3, 1) both;
+      position: relative;
     }
 
     .question-stem {
@@ -780,7 +773,6 @@
       border: 1.5px solid var(--border);
       background: var(--bg-input);
       text-align: inherit;
-      transition: border-color 0.15s ease, background-color 0.15s ease;
     }
 
     .option-btn:hover {
@@ -1719,7 +1711,7 @@
         };
       }
 
-      // Fisher-Yates shuffle on MCQ options + synchronized explanations + remapped correctIndex
+      // Balanced Fisher-Yates shuffle on MCQ options + synchronized explanations
       function shuffleMcqOptions(options, correctIndex, optionExplanations) {
         var safeOpts = Array.isArray(options) && options.length >= 2
           ? options.slice(0, 4).map(String)
@@ -1983,7 +1975,7 @@
 
       function toFriendlyArabicError(status, rawMessage) {
         var lower = String(rawMessage || "").toLowerCase();
-        if (status === 400 && lower.indexOf("api key") !== -1 || status === 401 || status === 403) {
+        if ((status === 400 && lower.indexOf("api key") !== -1) || status === 401 || status === 403) {
           return "مفتاح Gemini API غير صالح أو لا يملك الصلاحية المطلوبة. تحقق من المفتاح ثم أعد المحاولة.";
         }
         if (status === 429 || lower.indexOf("quota") !== -1 || lower.indexOf("resource_exhausted") !== -1) {
@@ -2219,6 +2211,7 @@
           showGradeError("");
 
           setStage("exam");
+          buildQuestionNavChips();
           renderExamView();
         } catch (err) {
           showSetupError(err && err.message ? err.message : "حدث خطأ أثناء توليد الاختبار.");
@@ -2230,7 +2223,7 @@
         }
       }
 
-      // Exam Solve View (Question by Question + Real-Time Progress Bar)
+      // Exam Solve View (Static Container, Zero Shift or Re-render on Answer Selection)
       function getFlattenedQuestions() {
         if (!appState.exam) return [];
         var list = [];
@@ -2252,6 +2245,21 @@
         return Boolean((sub.textAnswer && sub.textAnswer.trim()) || sub.imageDataUrl);
       }
 
+      function buildQuestionNavChips() {
+        var flat = getFlattenedQuestions();
+        el.questionNavChips.innerHTML = flat
+          .map(function (item, i) {
+            var label = (item.type === "mcq" ? "س" : "م") + (item.index + 1);
+            return (
+              '<button type="button" class="q-nav-chip" data-q-index="' + i + '">' +
+              '<span class="q-nav-chip-icon">○</span>' +
+              "<span>" + label + "</span>" +
+              "</button>"
+            );
+          })
+          .join("");
+      }
+
       function updateExamProgressUi() {
         var flat = getFlattenedQuestions();
         var total = flat.length;
@@ -2262,20 +2270,27 @@
         el.solvedProgressLabel.textContent = "تم الحل " + solved + " / " + total + " (" + pct + "%)";
         el.examProgressBar.style.transform = "scaleX(" + (total > 0 ? solved / total : 0) + ")";
 
-        el.questionNavChips.innerHTML = flat
-          .map(function (item, i) {
-            var isCur = i === appState.currentQuestionIndex;
-            var ok = isQuestionSolved(item);
-            var cls = "q-nav-chip" + (isCur ? " current" : "") + (ok ? " solved" : "");
-            var label = (item.type === "mcq" ? "س" : "م") + (item.index + 1);
-            return (
-              '<button type="button" class="' + cls + '" data-q-index="' + i + '">' +
-              "<span>" + (ok ? "✓" : "○") + "</span>" +
-              "<span>" + label + "</span>" +
-              "</button>"
-            );
-          })
-          .join("");
+        var chips = el.questionNavChips.querySelectorAll(".q-nav-chip");
+        if (chips.length !== total) {
+          buildQuestionNavChips();
+          chips = el.questionNavChips.querySelectorAll(".q-nav-chip");
+        }
+
+        for (var i = 0; i < flat.length; i++) {
+          var chip = chips[i];
+          if (!chip) continue;
+          var isCur = i === appState.currentQuestionIndex;
+          var ok = isQuestionSolved(flat[i]);
+          chip.classList.toggle("current", isCur);
+          chip.classList.toggle("solved", ok);
+          var iconEl = chip.querySelector(".q-nav-chip-icon");
+          if (iconEl) {
+            var targetIcon = ok ? "✓" : "○";
+            if (iconEl.textContent !== targetIcon) {
+              iconEl.textContent = targetIcon;
+            }
+          }
+        }
       }
 
       function renderExamView() {
@@ -2309,7 +2324,7 @@
               .map(function (optText, optIdx) {
                 var sel = selectedIdx === optIdx;
                 return (
-                  '<button type="button" dir="' + (isEnglish ? "ltr" : "rtl") + '" class="option-btn ' + (sel ? "selected" : "") + '" data-opt-index="' + optIdx + '">' +
+                  '<button type="button" aria-pressed="' + (sel ? "true" : "false") + '" dir="' + (isEnglish ? "ltr" : "rtl") + '" class="option-btn ' + (sel ? "selected" : "") + '" data-opt-index="' + optIdx + '">' +
                   '<span class="option-letter">' + letters[optIdx] + "</span>" +
                   '<span dir="' + (isEnglish ? "ltr" : "auto") + '" class="option-text break-safe" style="text-align:' + (isEnglish ? "left" : "start") + ';">' + escapeHtml(optText) + "</span>" +
                   "</button>"
@@ -2332,15 +2347,11 @@
             '<div class="essay-media-tools">' +
             '<button type="button" id="openCameraBtn" class="btn-secondary">📷 تصوير بالكاميرا</button>' +
             '<label class="btn-secondary" for="essayImageInput" style="cursor:pointer;">🖼️ رفع صورة<input type="file" id="essayImageInput" accept="image/*" class="hidden" /></label>' +
+            "</div>" +
+            '<div id="essayPreviewBox" class="essay-preview-box' + (sub.imageDataUrl ? "" : " hidden") + '">' +
+            '<img id="essayPreviewImg" src="' + escapeHtml(sub.imageDataUrl || "") + '" alt="صورة الإجابة المرفقة" class="essay-preview-img" />' +
+            '<button type="button" id="removeEssayImgBtn" class="btn-danger-ghost">حذف الصورة</button>' +
             "</div>";
-
-          if (sub.imageDataUrl) {
-            bodyHtml +=
-              '<div class="essay-preview-box">' +
-              '<img src="' + escapeHtml(sub.imageDataUrl) + '" alt="صورة الإجابة المرفقة" class="essay-preview-img" />' +
-              '<button type="button" id="removeEssayImgBtn" class="btn-danger-ghost">حذف الصورة</button>' +
-              "</div>";
-          }
         }
 
         bodyHtml +=
@@ -2351,22 +2362,28 @@
             : '<button type="button" id="nextQuestionBtn" class="btn-primary">التالي</button>') +
           "</div>";
 
-        el.questionStageCard.classList.remove("question-stage");
-        void el.questionStageCard.offsetWidth;
-        el.questionStageCard.classList.add("question-stage");
         el.questionStageCard.innerHTML = bodyHtml;
-
         bindQuestionStageEvents(cur);
       }
 
       function bindQuestionStageEvents(cur) {
         if (cur.type === "mcq") {
-          el.questionStageCard.querySelectorAll(".option-btn").forEach(function (btn) {
+          var optBtns = el.questionStageCard.querySelectorAll(".option-btn");
+          optBtns.forEach(function (btn) {
             btn.addEventListener("click", function () {
               var idx = Number(btn.getAttribute("data-opt-index"));
               var prev = appState.mcqAnswers[cur.data.id];
-              appState.mcqAnswers[cur.data.id] = prev === idx ? null : idx;
-              renderExamView();
+              var nextVal = prev === idx ? null : idx;
+              appState.mcqAnswers[cur.data.id] = nextVal;
+
+              // Update selection state in place with zero DOM replacement or animation
+              optBtns.forEach(function (otherBtn) {
+                var oIdx = Number(otherBtn.getAttribute("data-opt-index"));
+                var isSel = nextVal === oIdx;
+                otherBtn.classList.toggle("selected", isSel);
+                otherBtn.setAttribute("aria-pressed", isSel ? "true" : "false");
+              });
+              updateExamProgressUi();
             });
           });
         } else {
@@ -2400,7 +2417,8 @@
                   textAnswer: existing.textAnswer || "",
                   imageDataUrl: dataUrl
                 };
-                renderExamView();
+                updateEssayPreviewInPlace(dataUrl);
+                updateExamProgressUi();
               }).catch(function () {
                 showGradeError("تعذر معالجة الصورة المرفوعة.");
               });
@@ -2415,7 +2433,8 @@
                 textAnswer: existing.textAnswer || "",
                 imageDataUrl: ""
               };
-              renderExamView();
+              updateEssayPreviewInPlace("");
+              updateExamProgressUi();
             });
           }
         }
@@ -2444,6 +2463,19 @@
         var submitBtn = document.getElementById("submitExamBtn");
         if (submitBtn) {
           submitBtn.addEventListener("click", handleGradeExam);
+        }
+      }
+
+      function updateEssayPreviewInPlace(dataUrl) {
+        var box = document.getElementById("essayPreviewBox");
+        var img = document.getElementById("essayPreviewImg");
+        if (!box || !img) return;
+        if (dataUrl) {
+          img.src = dataUrl;
+          box.classList.remove("hidden");
+        } else {
+          img.removeAttribute("src");
+          box.classList.add("hidden");
         }
       }
 
@@ -2917,6 +2949,7 @@
             appState.essayAnswers = {};
             appState.currentQuestionIndex = 0;
             setStage("exam");
+            buildQuestionNavChips();
             renderExamView();
           });
         }
@@ -3244,7 +3277,8 @@
           };
           stopCamera();
           el.cameraModal.classList.add("hidden");
-          renderExamView();
+          updateEssayPreviewInPlace(dataUrl);
+          updateExamProgressUi();
         });
       });
 
