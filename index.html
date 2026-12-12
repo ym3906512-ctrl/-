@@ -153,7 +153,7 @@
       flex-direction: column;
     }
 
-    /* Clean Top Bar */
+    /* Minimal Clean TopBar */
     .topbar {
       position: sticky;
       top: 0;
@@ -880,8 +880,10 @@
 
     /* Report View (Zero Horizontal Overflow on Mobile) */
     .report-wrap {
+      width: 100%;
       max-width: 896px;
       margin: 0 auto;
+      overflow-x: hidden;
     }
 
     .report-header {
@@ -1085,6 +1087,7 @@
 
     /* History Cards */
     .history-wrap {
+      width: 100%;
       max-width: 896px;
       margin: 0 auto;
     }
@@ -1716,6 +1719,41 @@
         };
       }
 
+      // Fisher-Yates shuffle on MCQ options + synchronized explanations + remapped correctIndex
+      function shuffleMcqOptions(options, correctIndex, optionExplanations) {
+        var safeOpts = Array.isArray(options) && options.length >= 2
+          ? options.slice(0, 4).map(String)
+          : ["أ", "ب", "ج", "د"];
+        while (safeOpts.length < 4) {
+          safeOpts.push("—");
+        }
+
+        var safeExps = Array.isArray(optionExplanations)
+          ? optionExplanations.slice(0, 4).map(String)
+          : [];
+        while (safeExps.length < 4) {
+          safeExps.push("");
+        }
+
+        var validCorrect = (typeof correctIndex === "number" && correctIndex >= 0 && correctIndex < 4)
+          ? correctIndex
+          : 0;
+
+        var perm = [0, 1, 2, 3];
+        for (var i = perm.length - 1; i > 0; i--) {
+          var j = Math.floor(Math.random() * (i + 1));
+          var tmp = perm[i];
+          perm[i] = perm[j];
+          perm[j] = tmp;
+        }
+
+        return {
+          options: perm.map(function (idx) { return safeOpts[idx]; }),
+          optionExplanations: perm.map(function (idx) { return safeExps[idx]; }),
+          correctIndex: perm.indexOf(validCorrect)
+        };
+      }
+
       function getSavedApiKey() {
         try {
           return (localStorage.getItem(STORAGE_KEYS.apiKey) || "").trim();
@@ -1906,7 +1944,7 @@
         el.gradeError.classList.remove("hidden");
       }
 
-      // Gemini API Client (models/gemini-3.5-flash-lite)
+      // Gemini API Client (models/gemini-3.5-flash-lite + Exponential Backoff)
       function extractJsonObject(rawText) {
         var trimmed = String(rawText || "").trim();
         var cleaned = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/```$/i, "").trim();
@@ -1922,19 +1960,55 @@
         }
       }
 
-      async function callGeminiJson(apiKey, parts, systemInstruction, temperature) {
+      function sleep(ms) {
+        return new Promise(function (resolve) {
+          window.setTimeout(resolve, ms);
+        });
+      }
+
+      function isTransientStatus(status, message) {
+        if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+          return true;
+        }
+        var lower = String(message || "").toLowerCase();
+        return (
+          lower.indexOf("high demand") !== -1 ||
+          lower.indexOf("overloaded") !== -1 ||
+          lower.indexOf("unavailable") !== -1 ||
+          lower.indexOf("rate limit") !== -1 ||
+          lower.indexOf("resource_exhausted") !== -1 ||
+          lower.indexOf("try again") !== -1
+        );
+      }
+
+      function toFriendlyArabicError(status, rawMessage) {
+        var lower = String(rawMessage || "").toLowerCase();
+        if (status === 400 && lower.indexOf("api key") !== -1 || status === 401 || status === 403) {
+          return "مفتاح Gemini API غير صالح أو لا يملك الصلاحية المطلوبة. تحقق من المفتاح ثم أعد المحاولة.";
+        }
+        if (status === 429 || lower.indexOf("quota") !== -1 || lower.indexOf("resource_exhausted") !== -1) {
+          return "تم الوصول للحد المؤقت لعدد الطلبات على مفتاحك. انتظر قليلاً ثم أعد المحاولة.";
+        }
+        if (status === 503 || lower.indexOf("high demand") !== -1 || lower.indexOf("overloaded") !== -1) {
+          return "الخادم يشهد ضغطاً مؤقتاً الآن رغم إعادة المحاولة تلقائياً. يرجى المحاولة بعد لحظات.";
+        }
+        return rawMessage || "تعذر الاتصال بخدمة التحليل. يرجى المحاولة مرة أخرى.";
+      }
+
+      async function callGeminiJson(apiKey, parts, systemInstruction, temperature, onRetryStatus) {
         var url =
           "https://generativelanguage.googleapis.com/v1beta/" +
           GEMINI_MODEL +
           ":generateContent?key=" +
           encodeURIComponent(apiKey);
 
-        var maxAttempts = 2;
+        var maxAttempts = 4;
+        var baseDelayMs = 1100;
         var lastError = null;
 
         for (var attempt = 0; attempt < maxAttempts; attempt++) {
           var controller = new AbortController();
-          var timer = window.setTimeout(function () { controller.abort(); }, 65000);
+          var timer = window.setTimeout(function () { controller.abort(); }, 60000);
 
           try {
             var response = await fetch(url, {
@@ -1954,16 +2028,25 @@
             });
             window.clearTimeout(timer);
 
-            var data = await response.json();
+            var data = null;
+            try {
+              data = await response.json();
+            } catch (jsonErr) {
+              data = null;
+            }
+
             if (!response.ok) {
               var msg = (data && data.error && data.error.message) ? data.error.message : ("HTTP " + response.status);
-              lastError = new Error(msg);
-              var retriable = response.status === 429 || response.status === 503;
-              if (retriable && attempt < maxAttempts - 1) {
-                await new Promise(function (resolve) { window.setTimeout(resolve, 1200); });
+              var canRetry = isTransientStatus(response.status, msg) && attempt < maxAttempts - 1;
+              if (canRetry) {
+                var backoffMs = baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+                if (typeof onRetryStatus === "function") {
+                  onRetryStatus(attempt + 2, maxAttempts);
+                }
+                await sleep(backoffMs);
                 continue;
               }
-              throw lastError;
+              throw new Error(toFriendlyArabicError(response.status, msg));
             }
 
             var textOut = data && data.candidates && data.candidates[0] &&
@@ -1977,10 +2060,21 @@
           } catch (err) {
             window.clearTimeout(timer);
             lastError = err;
+            var isNetworkOrAbort = (err && (err.name === "AbortError" || err instanceof TypeError));
+            if (isNetworkOrAbort && attempt < maxAttempts - 1) {
+              var retryWait = baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+              if (typeof onRetryStatus === "function") {
+                onRetryStatus(attempt + 2, maxAttempts);
+              }
+              await sleep(retryWait);
+              continue;
+            }
             if (err && err.name === "AbortError") {
               lastError = new Error("انتهت مهلة الاتصال بالنموذج. يرجى المحاولة مرة أخرى.");
+            } else if (err instanceof TypeError) {
+              lastError = new Error("تعذر الوصول إلى الشبكة. تحقق من الاتصال بالإنترنت ثم أعد المحاولة.");
             }
-            if (attempt < maxAttempts - 1) continue;
+            break;
           }
         }
         throw lastError || new Error("تعذر الاتصال بواجهة Gemini API.");
@@ -2042,6 +2136,7 @@
           "أنت خبير تربوي في إعداد اختبارات الثانوية العامة القائمة على الفهم والاستنتاج. " +
           getBranchGuidance(appState.subject, appState.specialty) + " " +
           "يُمنع نهائياً كتابة اسم القاعدة أو المفهوم موضع القياس بجانب السؤال أو داخله كعنوان. " +
+          "في أسئلة الاختيار من متعدد: اجعل الاختيارات الأربعة متقاربة في الطول والتفصيل تماماً بحيث لا يبرز الخيار الصحيح بطوله، ووزّع موقع الإجابة الصحيحة عشوائياً وبالتساوي بين المواضع (0، 1، 2، 3) دون تكرار موضع ثابت. " +
           "أعد كائن JSON فقط مطابقاً تماماً للمخطط التالي:\n" +
           "{\n" +
           '  "title": "عنوان موجز للاختبار",\n' +
@@ -2072,7 +2167,16 @@
           bundle.combinedText;
 
         try {
-          var result = await callGeminiJson(apiKey, [{ text: userPrompt }], systemPrompt, 0.35);
+          var result = await callGeminiJson(
+            apiKey,
+            [{ text: userPrompt }],
+            systemPrompt,
+            0.35,
+            function (attempt, total) {
+              el.generateExamBtn.textContent = "ضغط مؤقت · إعادة المحاولة (" + attempt + "/" + total + ")...";
+            }
+          );
+
           var mcqs = Array.isArray(result.mcqs) ? result.mcqs : [];
           var essays = Array.isArray(result.essays) ? result.essays : [];
 
@@ -2088,12 +2192,13 @@
             specialty: appState.specialty,
             difficulty: appState.difficulty,
             mcqs: mcqs.map(function (m, idx) {
+              var shuffled = shuffleMcqOptions(m.options, m.correctIndex, m.optionExplanations);
               return {
                 id: m.id || "mcq-" + (idx + 1),
                 stem: String(m.stem || ""),
-                options: Array.isArray(m.options) ? m.options.slice(0, 4).map(String) : ["أ", "ب", "ج", "د"],
-                correctIndex: typeof m.correctIndex === "number" ? m.correctIndex : 0,
-                optionExplanations: Array.isArray(m.optionExplanations) ? m.optionExplanations.map(String) : []
+                options: shuffled.options,
+                correctIndex: shuffled.correctIndex,
+                optionExplanations: shuffled.optionExplanations
               };
             }),
             essays: essays.map(function (e, idx) {
@@ -2473,8 +2578,8 @@
 
             var gradeSystem =
               "أنت المصحح الواعي لاختبارات الثانوية العامة (" + formatSubjectAndSpecialty(exam.subject, exam.specialty) + "). " +
-              "قيّم إجابة الطالب المقالية بناءً على صحة المعنى والمنطق والفهم العلمي أو اللغوي، ولا تشترط التطابق الحرفي مع الإجابة النموذجية. " +
-              "إذا أدت الإجابة المعنى الصحيح ولو بصياغة مختلفة أو مختصرة تُمنح الدرجة الكاملة. " +
+              "قيّم إجابة الطالب المقالية (سواء كانت مكتوبة أو مستخرجة من صورة خط اليد) بناءً على الفهم الصحيح والمعنى والمنطق العلمي أو الأدبي، ولا تشترط التطابق الحرفي للكلمات أو الحفظ الأصم. " +
+              "إذا أدت الإجابة المعنى المطلوب بصياغة صحيحة ولو مختلفة أو مختصرة تُمنح الدرجة الكاملة، وإذا نقصت جزئية فاشرحها بشكل بنّاء ومشجع. " +
               "اكتب نقاط القوة والنقاط الناقصة والتعقيب بالعربية الفصحى الواضحة مع وضع المصطلحات الأجنبية بين backticks هكذا `term`. " +
               "أعد كائن JSON فقط بالتنسيق:\n" +
               "{\n" +
@@ -2485,8 +2590,8 @@
               '      "score": 0,\n' +
               '      "status": "excellent|good|partial|weak|unanswered",\n' +
               '      "strengths": ["نقطة قوة"],\n' +
-              '      "missingPoints": ["نقطة ناقصة إن وجدت"],\n' +
-              '      "feedbackSummary": "تعقيب موجز بالعربية"\n' +
+              '      "missingPoints": ["توجيه بنّاء للنقطة الناقصة إن وجدت"],\n' +
+              '      "feedbackSummary": "تعقيب موجز وبنّاء بالعربية"\n' +
               "    }\n" +
               "  ]\n" +
               "}";
@@ -2495,7 +2600,17 @@
               text: "الأسئلة المقالية وإجابات الطالب المطلوب تقييمها:\n" + JSON.stringify(essaysPayload)
             });
 
-            var graded = await callGeminiJson(apiKey, parts, gradeSystem, 0.2);
+            var graded = await callGeminiJson(
+              apiKey,
+              parts,
+              gradeSystem,
+              0.2,
+              function (attempt, total) {
+                if (submitBtn) {
+                  submitBtn.textContent = "ضغط مؤقت · إعادة المحاولة (" + attempt + "/" + total + ")...";
+                }
+              }
+            );
             var evals = Array.isArray(graded.evaluations) ? graded.evaluations : [];
 
             essayResults = exam.essays.map(function (es) {
